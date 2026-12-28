@@ -6,6 +6,8 @@ import secrets
 import json
 import hashlib
 import shutil
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timezone
 from fastapi import FastAPI, Request, UploadFile, File, Form
@@ -26,18 +28,13 @@ STORAGE.mkdir(exist_ok=True)
 
 TOKEN_TTL = 3600
 TOKENS = {}
-SHARES = {}
 
 SECRET_KEY = os.getenv("SECRET_KEY", "fastpan-secret")
 PROJECT_ROOT = Path(__file__).resolve().parent
-SHARE_FILE = PROJECT_ROOT / "shares.json"
-# 迁移：如果旧位置有 shares.json 且新位置没有，则移动过去
-_old_share = STORAGE / "shares.json"
-if _old_share.exists() and not SHARE_FILE.exists():
-    try:
-        os.replace(str(_old_share), str(SHARE_FILE))
-    except Exception:
-        pass
+DATA_DIR = Path(os.getenv("DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
+if DATA_DIR.is_relative_to(STORAGE.resolve()):
+    raise ValueError("DATA_DIR 必须位于文件存储目录之外")
+DB_PATH = DATA_DIR / "fastpan.sqlite3"
 
 app = FastAPI()
 
@@ -45,7 +42,7 @@ app = FastAPI()
 def safe_path(rel: str) -> Path:
     rel = rel.lstrip("/")
     p = (STORAGE / rel).resolve()
-    if not str(p).startswith(str(STORAGE.resolve())):
+    if not p.is_relative_to(STORAGE.resolve()):
         raise ValueError("非法路径")
     return p
 
@@ -77,30 +74,46 @@ def zip_dir(path: Path):
 def hash_pw(pw: str) -> str:
     return hashlib.sha256((pw + SECRET_KEY).encode()).hexdigest()
 
-def load_shares():
-    global SHARES
-    if SHARE_FILE.exists():
-        try:
-            with open(SHARE_FILE, "r", encoding="utf-8") as f:
-                SHARES = json.load(f)
-        except Exception:
-            SHARES = {}
-    # 清理过期
-    now = time.time()
-    changed = False
-    for k in list(SHARES.keys()):
-        exp = SHARES[k].get("exp")
-        if exp and exp < now:
-            del SHARES[k]
-            changed = True
-    if changed:
-        save_shares()
+def share_db():
+    db = sqlite3.connect(DB_PATH)
+    db.row_factory = sqlite3.Row
+    return db
 
-def save_shares():
-    tmp = SHARE_FILE.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(SHARES, f, ensure_ascii=False)
-    os.replace(tmp, SHARE_FILE)
+def init_share_db():
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(share_db()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS shares (
+                token TEXT PRIMARY KEY, path TEXT NOT NULL,
+                exp REAL, pw_hash TEXT
+            )
+        """)
+        db.execute("CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)")
+        migrated = db.execute(
+            "SELECT 1 FROM migrations WHERE name = 'legacy_shares'"
+        ).fetchone()
+        if migrated:
+            return
+        sources = (DATA_DIR / "shares.json", PROJECT_ROOT / "shares.json",
+                   STORAGE / "shares.json")
+        source = next((path for path in sources if path.is_file()), None)
+        if source is None:
+            return
+        entries = json.loads(source.read_text(encoding="utf-8"))
+        db.executemany(
+            "INSERT OR IGNORE INTO shares VALUES (?, ?, ?, ?)",
+            ((token, entry["path"], entry.get("exp") or None, entry.get("pw_hash"))
+             for token, entry in entries.items()),
+        )
+        db.execute("INSERT INTO migrations VALUES ('legacy_shares')")
+
+def get_share(token):
+    with closing(share_db()) as db:
+        return db.execute(
+            "SELECT path, exp, pw_hash FROM shares WHERE token = ? AND (exp IS NULL OR exp >= ?)",
+            (token, time.time()),
+        ).fetchone()
 
 # 新增：获取 git 版本（优先环境变量，回退到 `git describe`，最后为 unknown）
 def get_git_version():
@@ -120,30 +133,56 @@ def get_git_version():
 GIT_VERSION = get_git_version()
 
 # 启动时加载持久化的分享（如果存在）
-load_shares()
+init_share_db()
 
 # ================== HTML ==================
 HTML = """<!doctype html>
-<html class="h-full" x-data="{dark: localStorage.theme==='dark'}" :class="{'dark':dark}">
+<html lang="zh-CN" class="h-full">
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="https://cdn.tailwindcss.com"></script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
 <script>
-tailwind.config = { darkMode:'class' }
+document.documentElement.classList.toggle("dark", localStorage.theme === "dark");
+if (window.tailwind) tailwind.config = { darkMode: "class" };
 </script>
+<style>
+  body {
+    background-image: radial-gradient(ellipse at top right, #bfdbfe80, transparent 42rem);
+    background-attachment: fixed;
+  }
+  .dark body { background-image: radial-gradient(ellipse at top right, #1e3a8a66, transparent 42rem); }
+  .file-panel { box-shadow: 0 14px 40px -24px #1e40af66; }
+  [data-file-name] { transition: background-color 160ms ease; }
+  [data-file-name] > :first-child { min-width: 0; overflow-wrap: anywhere; }
+  [id$="Modal"].hidden { display: none; }
+  [id$="Modal"]:not(.hidden) { animation: fade-in 160ms ease-out both; padding: 1rem; }
+  [id$="Modal"] > :first-child { max-width: 100%; }
+  [id$="Modal"]:not(.hidden) > :first-child,
+  .file-panel { animation: rise-in 220ms ease-out both; }
+  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes rise-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-file-name] { transition: none; }
+    [id$="Modal"]:not(.hidden), [id$="Modal"]:not(.hidden) > :first-child,
+    .file-panel { animation: none; }
+  }
+</style>
 <title>FastPan</title>
 </head>
 <body class="h-full bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100">
 
-<div class="max-w-5xl mx-auto p-4">
+<div class="max-w-5xl mx-auto px-4 py-6 sm:px-8 sm:py-10">
 
 <header class="flex justify-between items-center mb-6">
-<h1 class="text-2xl font-bold text-blue-500">FastPan</h1>
-<div class="flex gap-3">
-<button onclick="toggleDark()"><i class="bi bi-moon"></i></button>
+<h1 class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white"><i class="bi bi-cloud-fill text-blue-500 mr-2" aria-hidden="true"></i>FastPan</h1>
+<div class="flex items-center gap-3">
+<button aria-label="切换深色模式" onclick="toggleDark()" class="rounded-xl bg-white px-3 py-2 text-slate-700 hover:bg-blue-50 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"><i class="bi bi-moon"></i></button>
 {% if not login %}
-<button onclick="openLogin()" class="px-3 py-1 bg-blue-500 text-white rounded">登录</button>
+<button onclick="openLogin()" class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl">登录</button>
 {% else %}
 <a href="/logout" class="text-sm text-slate-400">退出</a>
 {% endif %}
@@ -184,7 +223,7 @@ tailwind.config = { darkMode:'class' }
  placeholder="搜索当前目录的文件和文件夹"
  class="mb-3 w-full rounded-xl bg-white p-3 dark:bg-slate-800">
 {% endif %}
-<div class="bg-white dark:bg-slate-800 rounded-xl divide-y">
+<div class="file-panel bg-white dark:bg-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-700">
 {% if parent %}
 <a href="/?path={{ parent }}" class="block p-3 text-blue-500"><i class="bi bi-arrow-left"></i> 返回</a>
 {% endif %}
@@ -198,7 +237,7 @@ tailwind.config = { darkMode:'class' }
 {% endif %}
 <div class="text-xs text-slate-400">{{ i.size }}</div>
 </div>
-<div class="flex gap-3 text-blue-500">
+<div class="ml-3 flex shrink-0 gap-3 text-blue-500">
 {% if i.is_dir %}
 <a href="/download/{{ i.full }}"><i class="bi bi-download"></i></a>
 {% else %}
@@ -212,6 +251,7 @@ tailwind.config = { darkMode:'class' }
 </div>
 </div>
 {% endfor %}
+{% if not items %}<p class="p-6 text-center text-sm text-slate-500 dark:text-slate-400">这个文件夹是空的</p>{% endif %}
 <p id="fileSearchEmpty" role="status" class="p-3 text-sm text-slate-500" hidden>没有匹配的文件或文件夹</p>
 </div>
 
@@ -328,6 +368,7 @@ if (fileSearch) {
 }
 
 let file=null;
+{% if login %}
 dropZone.onclick=()=>fileInput.click();
 fileInput.onchange=e=>{
  file=e.target.files[0];
@@ -339,6 +380,7 @@ dropZone.ondrop=e=>{
  fileHint.textContent=file.name;
 }
 dropZone.ondragover=e=>e.preventDefault();
+{% endif %}
 
 function upload(){
  if(!file)return;
@@ -636,26 +678,22 @@ async def download(path: str):
     return FileResponse(p, filename=p.name)
 
 @app.get("/share/{path:path}")
-async def share(path: str, ttl: int = 0, pw: str = ""):
-    t=secrets.token_urlsafe(8)
-    exp = None
-    if ttl and ttl > 0:
-        exp = time.time() + int(ttl)
-    entry = {"path":path,"exp":exp}
-    if pw:
-        entry["pw_hash"] = hash_pw(pw)
-    SHARES[t]=entry
-    save_shares()
+def share(path: str, ttl: int = 0, pw: str = ""):
+    t = secrets.token_urlsafe(16)
+    exp = time.time() + ttl if ttl > 0 else None
+    with closing(share_db()) as db, db:
+        db.execute("INSERT INTO shares VALUES (?, ?, ?, ?)",
+                   (t, path, exp, hash_pw(pw) if pw else None))
     expires_at = datetime.fromtimestamp(exp, timezone.utc).isoformat() if exp else None
     return JSONResponse({"url": f"{BASE_URL}/s/{t}", "expires_in": ttl if ttl and int(ttl) > 0 else None, "expires_at": expires_at})
 
 @app.get("/s/{token}")
 async def shared(token: str):
-    d=SHARES.get(token)
-    if not d: return HTMLResponse("链接已失效",404)
-    if d.get("exp") and d["exp"]<time.time(): return HTMLResponse("链接已失效",404)
+    d = get_share(token)
+    if d is None:
+        return HTMLResponse("链接已失效", 404)
     p=safe_path(d["path"])
-    if d.get("exp"):
+    if d["exp"]:
         exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d["exp"]))
     else:
         exp_str = "永久有效"
@@ -684,10 +722,10 @@ async def shared(token: str):
 
 @app.get("/download-share/{token}")
 async def download_share_get(token: str):
-    d=SHARES.get(token)
-    if not d: return HTMLResponse("链接已失效",404)
-    if d.get("exp") and d["exp"]<time.time(): return HTMLResponse("链接已失效",404)
-    if d.get("pw_hash"):
+    d = get_share(token)
+    if d is None:
+        return HTMLResponse("链接已失效", 404)
+    if d["pw_hash"]:
         # 返回一个简单的密码表单（POST 到同一路径）
         return HTMLResponse(f"""<!doctype html>
 <html>
@@ -703,11 +741,11 @@ async def download_share_get(token: str):
 
 @app.post("/download-share/{token}")
 async def download_share_post(token: str, pw: str = Form(None)):
-    d=SHARES.get(token)
-    if not d: return HTMLResponse("链接已失效",404)
-    if d.get("exp") and d["exp"]<time.time(): return HTMLResponse("链接已失效",404)
-    if d.get("pw_hash"):
-        if not pw or hash_pw(pw) != d.get("pw_hash"):
+    d = get_share(token)
+    if d is None:
+        return HTMLResponse("链接已失效", 404)
+    if d["pw_hash"]:
+        if not pw or not secrets.compare_digest(hash_pw(pw), d["pw_hash"]):
             return HTMLResponse("密码错误", status_code=403)
     return await download(d["path"])
 

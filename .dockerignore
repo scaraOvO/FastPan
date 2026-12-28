@@ -1,0 +1,7 @@
+.git
+.env
+storage
+data
+shares.json
+__pycache__
+.venv
