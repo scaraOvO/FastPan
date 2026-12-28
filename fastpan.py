@@ -502,33 +502,41 @@ function showToast(msg, type='info'){
 </html>
 """
 
+PAGE_TEMPLATE = Template(HTML)
+
 def render(**ctx):
     ctx.setdefault("git_version", GIT_VERSION)
-    return HTMLResponse(Template(HTML).render(**ctx))
+    return HTMLResponse(PAGE_TEMPLATE.render(**ctx))
 
 # ================== 路由 ==================
 @app.get("/")
-async def index(request: Request, path: str = ""):
+def index(request: Request, path: str = ""):
     p = safe_path(path)
     # 不再对未登录用户自动创建目录
     if not p.exists():
         if not is_login(request):
             return HTMLResponse("目录不存在", status_code=404)
         p.mkdir(parents=True, exist_ok=True)
-    items=[]
+    items = []
+    total_size = 0
     for f in sorted(p.iterdir()):
+        is_dir = f.is_dir()
+        size = dir_size(f)
+        # Path.rglob does not descend into directory symlinks.
+        if not (is_dir and f.is_symlink()):
+            total_size += size
         items.append({
             "name": f.name,
             "full": f"{path}/{f.name}".strip("/"),
-            "is_dir": f.is_dir(),
-            "size": human(dir_size(f))
+            "is_dir": is_dir,
+            "size": human(size)
         })
     parent="/".join(path.split("/")[:-1])
     return render(
         items=items,
         path=path,
         parent=parent,
-        total_size=human(dir_size(p)),
+        total_size=human(total_size),
         login=is_login(request)
     )
 
