@@ -5,6 +5,7 @@ import zipfile
 import secrets
 import json
 import hashlib
+import shutil
 from pathlib import Path
 from datetime import datetime, timezone
 from fastapi import FastAPI, Request, UploadFile, File, Form
@@ -273,7 +274,7 @@ tailwind.config = { darkMode:'class' }
   <div class="bg-white dark:bg-slate-800 p-6 rounded-xl w-80 relative">
     <button type="button" onclick="closeDelete()" class="absolute top-2 right-2 text-slate-400"><i class="bi bi-x-lg"></i></button>
     <h3 class="text-lg font-bold mb-2">确认删除</h3>
-    <p class="mb-3 text-slate-500">确认删除 <span id="delName" class="font-medium"></span> 吗？此操作不可恢复。</p>
+    <p class="mb-3 text-slate-500">确认删除 <span id="delName" class="font-medium"></span> 吗？删除文件夹会一并删除其中的内容。此操作不可恢复。</p>
     <div class="flex gap-2">
       <button onclick="closeDelete()" class="flex-1 py-2 rounded border">取消</button>
       <button onclick="doDelete()" class="flex-1 py-2 rounded bg-red-500 text-white">删除</button>
@@ -571,26 +572,30 @@ async def mkdir(request: Request, path: str="", name: str=""):
     return "ok"
 
 @app.get("/delete/{path:path}")
-async def delete(request: Request, path: str):
+def delete(request: Request, path: str):
+    wants_json = "application/json" in request.headers.get("accept", "")
     if not is_login(request):
-        if 'application/json' in request.headers.get('accept',''):
+        if wants_json:
             return JSONResponse({"ok": False, "error": "未登录"})
-        return RedirectResponse("/?msg=delete_failed",302)
+        return RedirectResponse("/?msg=delete_failed", 302)
 
-    p = safe_path(path)
+    target = Path(path.lstrip("/"))
     try:
-        if p.is_file():
+        root = STORAGE.resolve()
+        parent = (root / target.parent).resolve()
+        if target.name in ("", "..") or not parent.is_relative_to(root):
+            raise ValueError("非法删除路径")
+        p = parent / target.name
+        if p.is_symlink() or not p.is_dir():
             p.unlink()
         else:
-            for f in p.rglob("*"):
-                if f.is_file(): f.unlink()
-            p.rmdir()
-    except Exception as e:
-        if 'application/json' in request.headers.get('accept',''):
+            shutil.rmtree(p)
+    except (OSError, ValueError, RuntimeError) as e:
+        if wants_json:
             return JSONResponse({"ok": False, "error": str(e)})
-        return RedirectResponse(f"/?msg=delete_failed&name={quote(p.name)}",302)
+        return RedirectResponse(f"/?msg=delete_failed&name={quote(target.name)}",302)
 
-    if 'application/json' in request.headers.get('accept',''):
+    if wants_json:
         return JSONResponse({"ok": True, "name": p.name})
     return RedirectResponse(f"/?msg=deleted&name={quote(p.name)}",302)
 
