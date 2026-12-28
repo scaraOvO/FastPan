@@ -179,12 +179,17 @@ tailwind.config = { darkMode:'class' }
 {% endif %}
 
 <!-- 文件列表 -->
+{% if items %}
+<input id="fileSearch" type="search" aria-label="搜索当前目录"
+ placeholder="搜索当前目录的文件和文件夹"
+ class="mb-3 w-full rounded-xl bg-white p-3 dark:bg-slate-800">
+{% endif %}
 <div class="bg-white dark:bg-slate-800 rounded-xl divide-y">
 {% if parent %}
 <a href="/?path={{ parent }}" class="block p-3 text-blue-500"><i class="bi bi-arrow-left"></i> 返回</a>
 {% endif %}
 {% for i in items %}
-<div class="flex justify-between items-center p-3 hover:bg-blue-50 dark:hover:bg-slate-700">
+<div data-file-name="{{ i.name | e }}" class="flex justify-between items-center p-3 hover:bg-blue-50 dark:hover:bg-slate-700">
 <div>
 {% if i.is_dir %}
 <i class="bi bi-folder"></i> <a href="/?path={{ i.full }}" class="text-blue-500">{{ i.name }}</a>
@@ -207,6 +212,7 @@ tailwind.config = { darkMode:'class' }
 </div>
 </div>
 {% endfor %}
+<p id="fileSearchEmpty" role="status" class="p-3 text-sm text-slate-500" hidden>没有匹配的文件或文件夹</p>
 </div>
 
 <!-- 登录弹窗 -->
@@ -300,6 +306,27 @@ tailwind.config = { darkMode:'class' }
 <div id="toasts" class="fixed top-4 right-4 space-y-2 z-50"></div>
 
 <script>
+const fileSearch = document.getElementById("fileSearch");
+if (fileSearch) {
+  const rows = Array.from(document.querySelectorAll("[data-file-name]"), row => ({
+    row,
+    name: row.dataset.fileName.normalize().toLowerCase()
+  }));
+  const empty = document.getElementById("fileSearchEmpty");
+  const filterFiles = () => {
+    const query = fileSearch.value.trim().normalize().toLowerCase();
+    let hasMatch = false;
+    for (const { row, name } of rows) {
+      const matches = name.includes(query);
+      row.style.display = matches ? "" : "none";
+      hasMatch ||= matches;
+    }
+    empty.hidden = hasMatch;
+  };
+  fileSearch.addEventListener("input", filterFiles);
+  filterFiles();
+}
+
 let file=null;
 dropZone.onclick=()=>fileInput.click();
 fileInput.onchange=e=>{
